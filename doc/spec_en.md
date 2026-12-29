@@ -40,6 +40,11 @@ Sends an OSC message containing typed arguments to the target IP, port, and addr
   - `args` (array, optional): List of argument objects:
     - `type` (string): Specified as `"int"`, `"float"`, `"string"`, or `"bool"`.
     - `value` (any): The argument payload.
+- **Destination Check**:
+  - The host is resolved first, and the resolved IP is checked and used for sending.
+  - Allowed by default: loopback, private (RFC 1918 / RFC 4193), link-local unicast, and `255.255.255.255`. Everything else, including multicast, is rejected with an error.
+  - `OSC_ALLOW_EXTERNAL=true` (environment variable) disables this check.
+  - A socket is opened and closed for each message.
 - **Casting & Validations**:
   - `int`: Encoded as a 32-bit signed integer (`int32`). Values must fall in the range `-2147483648` to `2147483647`.
   - `float`: Encoded as a 32-bit IEEE 754 single-precision float (`float32`).

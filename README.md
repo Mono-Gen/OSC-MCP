@@ -7,7 +7,8 @@
 ## Features
 
 - **No Third-Party Dependencies**: High security, simple compilation, and robust performance by building exclusively on Go's standard library.
-- **Flexible OSC Message Sending**: Send typed values (`int`, `float`, `string`, `bool`) to any target UDP IP and port with proper OSC 1.0 byte structures.
+- **Flexible OSC Message Sending**: Send typed values (`int`, `float`, `string`, `bool`) to a target UDP IP and port with proper OSC 1.0 byte structures.
+- **Local Network Only by Default**: Messages can be sent to this PC and to private (LAN) addresses. Other destinations are blocked unless you set `OSC_ALLOW_EXTERNAL=true`.
 - **Dynamic Port Listening**: Open UDP sockets on designated ports dynamically to receive incoming parameters from external devices.
 - **Message History Resource**: Expose recently received OSC messages on a specific port (up to 100 entries per port) to the AI client.
 - **Thread Safety**: Concurrent socket management and cache manipulation protected by `sync.RWMutex`.
@@ -75,6 +76,19 @@ Edit the Claude configuration file for your OS:
 }
 ```
 
+### 3. Allowed Destinations
+
+By default, `send_osc` can reach:
+- This PC (`127.0.0.1`, `localhost`)
+- Private and link-local addresses, such as `192.168.x.x`, `10.x.x.x`, `172.16.x.x`-`172.31.x.x` and `169.254.x.x`
+- The broadcast address `255.255.255.255`
+
+Anything else, including Internet and multicast addresses, returns an error. A host name is checked by the IP address it resolves to. To remove this restriction, add `OSC_ALLOW_EXTERNAL` to the server entry:
+
+```json
+"env": { "OSC_ALLOW_EXTERNAL": "true" }
+```
+
 ---
 
 ## Available Tools & Resources
@@ -82,7 +96,7 @@ Edit the Claude configuration file for your OS:
 The MCP server registers the following tools and resources to the AI agent:
 
 ### Tools
-- `send_osc`: Sends an OSC message to a specified UDP target IP, port, and OSC address.
+- `send_osc`: Sends an OSC message to a specified UDP target IP, port, and OSC address (this PC and the LAN by default).
 - `start_listen_osc`: Binds a local UDP port to start listening to incoming OSC messages.
 - `stop_listen_osc`: Closes the socket listener for the given port and stops the receiver thread.
 

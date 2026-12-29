@@ -92,10 +92,18 @@ The MCP server registers the following interfaces:
 *   **`send_osc`**
     - **Description**: Sends a single OSC message to a designated IP, port, and address.
     - **Arguments**:
-      - `host` (string, optional): Target IP address (default: `127.0.0.1`).
+      - `host` (string, optional): Target IP address (default: `127.0.0.1`). Only this PC and the LAN are reachable by default (see "Allowed destinations" below).
       - `port` (integer, required): Target UDP port (e.g., `9000` for VRChat).
       - `address` (string, required): OSC address pattern starting with `/`.
       - `args` (array, optional): List of typed arguments containing `type` (`"int"`, `"float"`, `"string"`, or `"bool"`) and `value`.
+    - **Allowed destinations**: To keep an AI from sending to the Internet by mistake, only these destinations are allowed by default:
+      - This PC (`127.0.0.1`, `localhost`)
+      - LAN addresses (`192.168.x.x`, `10.x.x.x`, `172.16.x.x`-`172.31.x.x`, `169.254.x.x`, etc.)
+      - Broadcast (`255.255.255.255`)
+    - **Other destinations**: To send to Internet or multicast addresses, add this line to the `osc-mcp` entry in the config file and restart the AI assistant:
+      ```json
+      "env": { "OSC_ALLOW_EXTERNAL": "true" }
+      ```
 
 *   **`start_listen_osc`**
     - **Description**: Binds a local UDP port to start listening to incoming OSC messages.
@@ -125,6 +133,9 @@ On Windows:
 ```cmd
 netstat -ano | findstr <port>
 ```
+
+### "is blocked" Error When Sending
+The destination is not this PC or a LAN address. Check the IP address for typos. If it is intended, apply the setting under "Other destinations" in `send_osc`.
 
 ### JSON-RPC Stream Corruption
 Do **not** print standard logs to `Stdout`. Any unexpected characters sent to standard output will corrupt the JSON-RPC stream and cause the MCP client to crash. Print all debugging logs to `Stderr`.

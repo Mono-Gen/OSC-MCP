@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -32,16 +33,23 @@ func main() {
 	}()
 
 	reader := bufio.NewReader(os.Stdin)
+	const maxCapacity = 1024 * 1024 // 1MB limit
+
 	log.Println("OSC-MCP Server is running. Listening on stdin...")
 
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readRequestLine(reader, maxCapacity)
 		if err != nil {
 			if err == io.EOF {
 				log.Println("Stdin reached EOF. Exiting...")
 				break
 			}
-			log.Printf("Error reading stdin: %v\n", err)
+			log.Printf("Error reading stdin line: %v\n", err)
+			// Send a parse error if it exceeded limit but don't crash
+			if errors.Is(err, errLineTooLong) {
+				sendErrorResponse(os.Stdout, nil, -32700, "Parse error: Line limit exceeded (1MB)")
+				continue
+			}
 			break
 		}
 
@@ -64,7 +72,50 @@ func main() {
 	log.Println("OSC-MCP Server stopped.")
 }
 
-func sendErrorResponse(w io.Writer, id any, code int, message string) {
+var errLineTooLong = errors.New("line exceeds maximum length limit")
+
+func readRequestLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if err != nil {
+			if err == bufio.ErrBufferFull {
+				// Chunk is full but no newline yet. Accumulate and check limit.
+				line = append(line, chunk...)
+				if len(line) > limit {
+					discardRestOfLine(r)
+					return nil, errLineTooLong
+				}
+				continue
+			}
+			// EOF or other errors
+			if len(chunk) > 0 {
+				line = append(line, chunk...)
+			}
+			return line, err
+		}
+		line = append(line, chunk...)
+		if len(line) > limit {
+			return nil, errLineTooLong
+		}
+		return line, nil
+	}
+}
+
+func discardRestOfLine(r *bufio.Reader) {
+	for {
+		_, err := r.ReadSlice('\n')
+		if err != nil {
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			break
+		}
+		break
+	}
+}
+
+func sendErrorResponse(w io.Writer, id *json.RawMessage, code int, message string) {
 	res := mcp.Response{
 		JSONRPC: "2.0",
 		Error: &mcp.RPCError{

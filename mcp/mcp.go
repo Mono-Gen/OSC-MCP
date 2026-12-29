@@ -17,17 +17,17 @@ import (
 
 // JSON-RPC 2.0 Types
 type Request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	ID      any             `json:"id,omitempty"`
+	JSONRPC string           `json:"jsonrpc"`
+	Method  string           `json:"method"`
+	Params  json.RawMessage  `json:"params,omitempty"`
+	ID      *json.RawMessage `json:"id,omitempty"`
 }
 
 type Response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *RPCError       `json:"error,omitempty"`
-	ID      any             `json:"id"`
+	JSONRPC string           `json:"jsonrpc"`
+	Result  json.RawMessage  `json:"result,omitempty"`
+	Error   *RPCError        `json:"error,omitempty"`
+	ID      *json.RawMessage `json:"id"`
 }
 
 type RPCError struct {
@@ -96,11 +96,13 @@ type CacheMessage struct {
 }
 
 type Server struct {
-	mu        sync.RWMutex
-	listeners map[int]*net.UDPConn
-	caches    map[int][]CacheMessage
-	bufPool   sync.Pool
-	logger    *log.Logger
+	mu         sync.RWMutex
+	listeners  map[int]*net.UDPConn
+	caches     map[int][]CacheMessage
+	bufPool    sync.Pool
+	logger     *log.Logger
+	wgMu       sync.Mutex
+	waitGroups map[int]*sync.WaitGroup
 }
 
 const (
@@ -111,8 +113,9 @@ const (
 // NewServer initializes and returns a new Server instance.
 func NewServer() *Server {
 	return &Server{
-		listeners: make(map[int]*net.UDPConn),
-		caches:    make(map[int][]CacheMessage),
+		listeners:  make(map[int]*net.UDPConn),
+		waitGroups: make(map[int]*sync.WaitGroup),
+		caches:     make(map[int][]CacheMessage),
 		bufPool: sync.Pool{
 			New: func() any {
 				return make([]byte, BufferSize)
@@ -146,7 +149,13 @@ func (s *Server) StartListen(host string, port int) error {
 	s.listeners[port] = conn
 	s.caches[port] = make([]CacheMessage, 0, MaxCacheSize)
 
-	go s.listenLoop(port, conn)
+	s.wgMu.Lock()
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	s.waitGroups[port] = wg
+	s.wgMu.Unlock()
+
+	go s.listenLoop(port, conn, wg)
 
 	s.logger.Printf("Started listening on %s", addrStr)
 	return nil
@@ -155,16 +164,26 @@ func (s *Server) StartListen(host string, port int) error {
 // StopListen closes the UDP listener socket for the given port.
 func (s *Server) StopListen(port int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	conn, ok := s.listeners[port]
 	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("no listener found on port %d", port)
 	}
 
 	err := conn.Close()
 	delete(s.listeners, port)
 	delete(s.caches, port)
+
+	s.wgMu.Lock()
+	wg, hasWg := s.waitGroups[port]
+	delete(s.waitGroups, port)
+	s.wgMu.Unlock()
+	s.mu.Unlock()
+
+	if hasWg {
+		wg.Wait()
+	}
 
 	s.logger.Printf("Stopped listening on port %d", port)
 	return err
@@ -173,17 +192,35 @@ func (s *Server) StopListen(port int) error {
 // CloseAll closes all open UDP sockets.
 func (s *Server) CloseAll() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var wgs []*sync.WaitGroup
 
 	for port, conn := range s.listeners {
 		conn.Close()
 		delete(s.listeners, port)
 		delete(s.caches, port)
+
+		s.wgMu.Lock()
+		if wg, hasWg := s.waitGroups[port]; hasWg {
+			wgs = append(wgs, wg)
+			delete(s.waitGroups, port)
+		}
+		s.wgMu.Unlock()
+	}
+	s.mu.Unlock()
+
+	for _, wg := range wgs {
+		wg.Wait()
 	}
 	s.logger.Println("Closed all active listeners")
 }
 
-func (s *Server) listenLoop(port int, conn *net.UDPConn) {
+func (s *Server) listenLoop(port int, conn *net.UDPConn, wg *sync.WaitGroup) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Printf("Recovered from panic in listenLoop on port %d: %v", port, r)
+		}
+		wg.Done()
+	}()
 	for {
 		buf := s.bufPool.Get().([]byte)
 		n, remoteAddr, err := conn.ReadFromUDP(buf)
@@ -230,6 +267,12 @@ func (s *Server) listenLoop(port int, conn *net.UDPConn) {
 
 // HandleRequest processes an incoming JSON-RPC Request and writes the Response.
 func (s *Server) HandleRequest(w io.Writer, req Request) {
+	// If ID is nil, it is a notification. We process it but do not write any response.
+	if req.ID == nil {
+		s.dispatch(req)
+		return
+	}
+
 	var res Response
 	res.JSONRPC = "2.0"
 	res.ID = req.ID
@@ -278,7 +321,7 @@ func (s *Server) dispatch(req Request) (json.RawMessage, *RPCError) {
 						"properties": map[string]any{
 							"host": map[string]any{
 								"type":        "string",
-								"description": "宛先IPアドレス。デフォルトは '127.0.0.1'。",
+								"description": "宛先IPアドレス。デフォルトは '127.0.0.1'。同じPCとLAN内だけに送信でき、それ以外は環境変数 OSC_ALLOW_EXTERNAL=true が必要です。",
 							},
 							"port": map[string]any{
 								"type":        "integer",
@@ -299,7 +342,7 @@ func (s *Server) dispatch(req Request) (json.RawMessage, *RPCError) {
 											"enum": []string{"int", "float", "string", "bool"},
 										},
 										"value": map[string]any{
-											"type": "any",
+											"description": "送信する引数の値。typeフィールドで指定した型に一致する必要があります。",
 										},
 									},
 									"required": []string{"type", "value"},

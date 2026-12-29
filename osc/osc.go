@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
+	"strconv"
 )
 
 // Argument represents an OSC argument.
 type Argument struct {
-	Type  string `json:"type"`  // "int", "float", "string", "bool"
+	Type  string `json:"type"` // "int", "float", "string", "bool"
 	Value any    `json:"value"`
 }
 
@@ -43,7 +45,11 @@ func EncodeMessage(msg Message) ([]byte, error) {
 		case "string":
 			typeTag += "s"
 		case "bool":
-			if val, ok := arg.Value.(bool); ok && val {
+			val, ok := arg.Value.(bool)
+			if !ok {
+				return nil, fmt.Errorf("invalid value for bool type: %v", arg.Value)
+			}
+			if val {
 				typeTag += "T"
 			} else {
 				typeTag += "F"
@@ -116,13 +122,23 @@ func encodeString(s string) []byte {
 
 // DecodePacket parses raw OSC packet data (Message or Bundle) into Messages.
 func DecodePacket(data []byte) ([]Message, error) {
+	return decodePacketWithDepth(data, 0)
+}
+
+const maxBundleDepth = 16
+
+func decodePacketWithDepth(data []byte, depth int) ([]Message, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty packet")
 	}
 
+	if depth > maxBundleDepth {
+		return nil, fmt.Errorf("exceeded maximum bundle nesting depth of %d", maxBundleDepth)
+	}
+
 	// Check for OSC Bundle signature
 	if len(data) >= 8 && string(data[:8]) == "#bundle\x00" {
-		return decodeBundle(data)
+		return decodeBundleWithDepth(data, depth)
 	}
 
 	// Otherwise parse as a single Message
@@ -225,7 +241,7 @@ func decodeString(data []byte, offset int) (string, int, error) {
 	return str, nextOffset, nil
 }
 
-func decodeBundle(data []byte) ([]Message, error) {
+func decodeBundleWithDepth(data []byte, depth int) ([]Message, error) {
 	if len(data) < 16 {
 		return nil, errors.New("insufficient data for bundle header")
 	}
@@ -246,7 +262,7 @@ func decodeBundle(data []byte) ([]Message, error) {
 		elementData := data[offset : offset+size]
 		offset += size
 
-		elementMessages, err := DecodePacket(elementData)
+		elementMessages, err := decodePacketWithDepth(elementData, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode bundle element: %w", err)
 		}
@@ -256,12 +272,35 @@ func decodeBundle(data []byte) ([]Message, error) {
 	return messages, nil
 }
 
+// allowExternalEnv を "true" にすると、送信先の制限を外す。
+const allowExternalEnv = "OSC_ALLOW_EXTERNAL"
+
+// isLocalNetworkIP は、同じPCか LAN 内にとどまる宛先かを判定する。
+// ループバック、プライベート(RFC 1918 / RFC 4193)、リンクローカル、255.255.255.255 を LAN 内とみなす。
+// マルチキャストは、ルーターを越える設定があり得るため含めない。
+func isLocalNetworkIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.Equal(net.IPv4bcast)
+}
+
+func isAllowedIP(ip net.IP) bool {
+	return os.Getenv(allowExternalEnv) == "true" || isLocalNetworkIP(ip)
+}
+
 // SendOSC sends an OSC Message to the specified target.
+// 送信のたびにソケットを開いて閉じる。接続を使い回さないので、同時に呼ばれても互いに影響しない。
 func SendOSC(host string, port int, msg Message) error {
-	addrStr := fmt.Sprintf("%s:%d", host, port)
-	udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
+	payload, err := EncodeMessage(msg)
+	if err != nil {
+		return fmt.Errorf("failed to encode OSC message: %w", err)
+	}
+
+	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return fmt.Errorf("failed to resolve UDP address: %w", err)
+	}
+	// ホスト名ではなく解決後のIPで判定し、そのIPへ送る(名前だけ見ると、外部を指すホスト名を通してしまう)
+	if !isAllowedIP(udpAddr.IP) {
+		return fmt.Errorf("sending to %s (%s) is blocked: only this PC and the local network are allowed by default. Set the environment variable %s=true to allow other destinations", host, udpAddr.IP, allowExternalEnv)
 	}
 
 	conn, err := net.DialUDP("udp", nil, udpAddr)
@@ -270,15 +309,8 @@ func SendOSC(host string, port int, msg Message) error {
 	}
 	defer conn.Close()
 
-	payload, err := EncodeMessage(msg)
-	if err != nil {
-		return fmt.Errorf("failed to encode OSC message: %w", err)
-	}
-
-	_, err = conn.Write(payload)
-	if err != nil {
+	if _, err := conn.Write(payload); err != nil {
 		return fmt.Errorf("failed to write UDP payload: %w", err)
 	}
-
 	return nil
 }

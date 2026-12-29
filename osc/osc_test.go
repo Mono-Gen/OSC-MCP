@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"net"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestEncodeDecodeMessage(t *testing.T) {
@@ -188,5 +191,162 @@ func TestInvalidPackets(t *testing.T) {
 	_, err = DecodePacket(truncated)
 	if err == nil {
 		t.Error("expected error for truncated packet")
+	}
+
+	// Test nested bundle depth limit
+	// Create a deeply nested bundle (depth 17, exceeding the limit of 16)
+	var nested []byte
+	// Base message
+	nested, _ = EncodeMessage(Message{Address: "/leaf"})
+	for i := 0; i < 17; i++ {
+		var buf bytes.Buffer
+		buf.Write([]byte("#bundle\x00"))
+		buf.Write([]byte{0, 0, 0, 0, 0, 0, 0, 1}) // Timetag
+
+		size := make([]byte, 4)
+		binary.BigEndian.PutUint32(size, uint32(len(nested)))
+		buf.Write(size)
+		buf.Write(nested)
+		nested = buf.Bytes()
+	}
+
+	_, err = DecodePacket(nested)
+	if err == nil {
+		t.Error("expected error for exceeding nested bundle limit")
+	}
+}
+
+func TestEncodeInvalidBool(t *testing.T) {
+	// Encoding with non-bool value for bool type should fail
+	_, err := EncodeMessage(Message{
+		Address: "/test",
+		Args:    []Argument{{Type: "bool", Value: "not_a_bool"}},
+	})
+	if err == nil {
+		t.Error("expected error when encoding non-bool value for bool type")
+	}
+}
+
+func TestIsAllowedIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		// 同じPC
+		{"127.0.0.1", true}, {"::1", true},
+		// プライベート(範囲の両端と、そのすぐ外側)
+		{"10.0.0.0", true}, {"10.255.255.255", true}, {"9.255.255.255", false}, {"11.0.0.0", false},
+		{"172.16.0.0", true}, {"172.31.255.255", true}, {"172.15.255.255", false}, {"172.32.0.0", false},
+		{"192.168.0.0", true}, {"192.168.255.255", true}, {"192.167.255.255", false}, {"192.169.0.0", false},
+		{"fd00::1", true}, {"::ffff:192.168.1.10", true},
+		// リンクローカルと、ルーターを越えないブロードキャスト
+		{"169.254.1.1", true}, {"fe80::1", true}, {"255.255.255.255", true},
+		// インターネット側・マルチキャスト・未指定
+		{"8.8.8.8", false}, {"203.0.113.1", false}, {"::ffff:8.8.8.8", false},
+		{"2001:db8::1", false}, {"239.0.0.1", false}, {"0.0.0.0", false},
+	}
+	for _, v := range []string{"", "false", "1"} {
+		t.Setenv("OSC_ALLOW_EXTERNAL", v)
+		for _, c := range cases {
+			ip := net.ParseIP(c.ip)
+			if ip == nil {
+				t.Fatalf("invalid test address %s", c.ip)
+			}
+			if got := isAllowedIP(ip); got != c.want {
+				t.Errorf("OSC_ALLOW_EXTERNAL=%q: isAllowedIP(%s) = %v, want %v", v, c.ip, got, c.want)
+			}
+		}
+	}
+	// "true" のときだけ制限を外す。実際には外部へ送らず、判定だけを確かめる
+	t.Setenv("OSC_ALLOW_EXTERNAL", "true")
+	if !isAllowedIP(net.ParseIP("203.0.113.1")) {
+		t.Error("external address should be allowed with OSC_ALLOW_EXTERNAL=true")
+	}
+}
+
+func TestSendOSCBlocksExternal(t *testing.T) {
+	t.Setenv("OSC_ALLOW_EXTERNAL", "")
+	// 203.0.113.0/24 は文書用のアドレスで、実在の機器には届かない
+	err := SendOSC("203.0.113.1", 9000, Message{Address: "/test"})
+	if err == nil || !strings.Contains(err.Error(), "OSC_ALLOW_EXTERNAL") {
+		t.Errorf("expected a blocked error that names the setting, got %v", err)
+	}
+}
+
+// LAN のアドレス(このPC自身のプライベートIP)へ、既定の設定のまま届くこと
+func TestSendOSCToLANAddress(t *testing.T) {
+	t.Setenv("OSC_ALLOW_EXTERNAL", "")
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.To4() == nil || !n.IP.IsPrivate() {
+			continue
+		}
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: n.IP})
+		if err != nil {
+			continue
+		}
+		defer conn.Close()
+		if err := SendOSC(n.IP.String(), conn.LocalAddr().(*net.UDPAddr).Port, Message{Address: "/lan"}); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 1024)
+		size, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msgs, err := DecodePacket(buf[:size]); err != nil || len(msgs) != 1 || msgs[0].Address != "/lan" {
+			t.Fatalf("unexpected message %v (%v)", msgs, err)
+		}
+		return
+	}
+	t.Skip("no private IPv4 address on this machine")
+}
+
+// 同時に送っても、互いの送信を失敗させないこと
+func TestSendOSCConcurrent(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadBuffer(1 << 20)
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+
+	const total = 50
+	errs := make(chan error, total)
+	for i := 0; i < total; i++ {
+		go func() { errs <- SendOSC("localhost", port, Message{Address: "/c"}) }()
+	}
+	for i := 0; i < total; i++ {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1024)
+	for i := 0; i < total; i++ {
+		if _, _, err := conn.ReadFromUDP(buf); err != nil {
+			t.Fatalf("received %d of %d messages: %v", i, total, err)
+		}
+	}
+}
+
+// 受け手がいないポートへ続けて送っても、失敗にならないこと(OSCは相手の有無を確認しない)
+func TestSendOSCWithoutReceiver(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	conn.Close()
+	for i := 0; i < 5; i++ {
+		if err := SendOSC("127.0.0.1", port, Message{Address: "/n"}); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
 	}
 }
